@@ -78,6 +78,7 @@ app.use(idempotencyMiddleware(db));
 app.get('/', (_, res) => res.json({ ok: true, service: 'Aeris payments backend' }));
 app.get('/health', (_, res) => res.json({ ok: true }));
 app.get('/health/orders', (_, res) => res.json({ revision: RELIABILITY_REVISION }));
+app.get('/health/commerce-events', (_, res) => res.json({ revision: 'cod-events-v1' }));
 app.get('/health/tbc', (_, res) => res.json({ revision: 'tbc-2026-09-09', configured: providerFor('tbc').isConfigured() }));
 app.get('/health/credo', (_, res) => res.json({ revision: 'credo-2026-09-09', configured: providerFor('credo').isConfigured() }));
 
@@ -106,8 +107,8 @@ app.post('/api/orders/cod', async (req, res, next) => {
     await db.query('INSERT INTO orders (id, bank, status, total_minor, items, customer) VALUES ($1, $2, $3, $4, $5, $6)', [orderId, 'cod', 'pending', totalMinor, JSON.stringify(items), JSON.stringify(request.customer)]);
     const shopifyOrder = await createAndAttachShopifyOrder({ orderId, paymentMethod: 'cod', items, customer: request.customer });
     // The database trigger has durably queued dashboard delivery.
-    sendMetaPurchaseEvent(req, { orderId, items, totalMinor, customer: request.customer }).catch((metaError) => {
-      console.error('Meta CAPI sync failed:', metaError.message);
+    sendMetaEvent(req, { orderId, items, totalMinor, customer: request.customer }).catch(() => {
+      console.error('Meta CAPI Purchase delivery failed');
     });
     res.status(201).json({ orderId, status: 'pending', shopifyOrderId: shopifyOrder.id, shopifyOrderName: shopifyOrder.name });
   } catch (error) { next(error); }
@@ -243,7 +244,46 @@ function getCustomerNameParts(customer = {}) {
   };
 }
 
-async function sendMetaPurchaseEvent(req, { orderId, items, totalMinor, customer }) {
+// Metadata travels outside the order body so retry keys never depend on cookies.
+function metaAllowed(req) {
+  return req.headers['x-aeris-marketing'] === 'yes' &&
+    config.allowedOrigins.includes(req.headers.origin) &&
+    ['https://aeris.ge', 'https://www.aeris.ge'].includes(req.headers.origin);
+}
+
+// This endpoint cannot accept an order, customer details or a client-supplied event name.
+const checkoutSchema = z.object({
+  id: z.string().uuid(),
+  items: z.array(z.object({
+    variantId: z.string().regex(/^\d{1,20}$/),
+    quantity: z.number().int().min(1).max(20),
+    lineMinor: z.number().int().min(0).max(10000000)
+  }).strict()).min(1).max(20)
+}).strict();
+const checkoutRequests = new Map();
+let windowStart = Date.now();
+app.post('/api/events/cod-start', (req, res) => {
+  if (!metaAllowed(req)) return res.sendStatus(403);
+  if (Date.now() - windowStart >= 60000) {
+    checkoutRequests.clear();
+    windowStart = Date.now();
+  }
+  const ip = getClientIp(req);
+  const count = checkoutRequests.get(ip) || 0;
+  if (count >= 12 || checkoutRequests.size >= 2000) return res.sendStatus(429);
+  checkoutRequests.set(ip, count + 1);
+  const parsed = checkoutSchema.safeParse(req.body);
+  if (!parsed.success) return res.sendStatus(400);
+  const { id, items } = parsed.data;
+  const totalMinor = items.reduce((sum, item) => sum + item.lineMinor, 0);
+  sendMetaEvent(req, { checkoutId: id, items, totalMinor }).catch(() => {
+    console.error('Meta CAPI InitiateCheckout delivery failed');
+  });
+  return res.sendStatus(202);
+});
+
+async function sendMetaEvent(req, { orderId, checkoutId, items, totalMinor, customer }) {
+  if (!metaAllowed(req)) return;
   const accessToken = process.env.META_CAPI_ACCESS_TOKEN;
   const pixelId = process.env.META_PIXEL_ID || '921615717643409';
   if (!accessToken || !pixelId) return;
@@ -254,26 +294,33 @@ async function sendMetaPurchaseEvent(req, { orderId, items, totalMinor, customer
     client_ip_address: getClientIp(req),
     client_user_agent: req.headers['user-agent']
   };
+  const fbp = req.headers['x-aeris-fbp'];
+  const fbc = req.headers['x-aeris-fbc'];
+  if (/^fb\.\d{1,3}\.\d{13}\.\d{1,24}$/.test(fbp)) userData.fbp = fbp;
+  if (/^fb\.\d{1,3}\.\d{13}\.[A-Za-z0-9_.-]{1,500}$/.test(fbc)) userData.fbc = fbc;
+  const path = req.headers['x-aeris-page'] || '';
+  const page = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:products\/[a-z0-9_-]+|cart)\/?$/i.test(path)
+    ? path : '/';
   if (phone) userData.ph = [sha256(phone)];
   if (firstName) userData.fn = [sha256(firstName)];
   if (lastName) userData.ln = [sha256(lastName)];
 
   const event = {
-    event_name: 'Purchase',
+    event_name: orderId ? 'Purchase' : 'InitiateCheckout',
     event_time: Math.floor(Date.now() / 1000),
-    event_id: orderId,
+    event_id: orderId || 'cod-start-' + checkoutId,
     action_source: 'website',
-    event_source_url: req.headers.referer || req.headers.origin || 'https://aeris.ge/cart',
+    event_source_url: req.headers.origin + page,
     user_data: userData,
     custom_data: {
       currency: 'GEL',
       value: Number((totalMinor / 100).toFixed(2)),
       content_type: 'product',
-      content_ids: items.map((item) => String(item.variantId || item.productId || item.title)).filter(Boolean),
+      content_ids: items.map(item => String(item.variantId).split('/').pop()),
       contents: items.map((item) => ({
-        id: String(item.variantId || item.productId || item.title),
+        id: String(item.variantId).split('/').pop(),
         quantity: item.quantity,
-        item_price: Number(((item.unitMinor || 0) / 100).toFixed(2))
+        item_price: Number(((item.unitMinor ?? item.lineMinor / item.quantity) / 100).toFixed(2))
       }))
     }
   };
@@ -284,13 +331,12 @@ async function sendMetaPurchaseEvent(req, { orderId, items, totalMinor, customer
   const response = await fetch('https://graph.facebook.com/v23.0/' + pixelId + '/events?access_token=' + encodeURIComponent(accessToken), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(8000)
   });
 
-  if (!response.ok) {
-    const message = await response.text();
-    throw new Error('Meta CAPI responded with ' + response.status + ': ' + message);
-  }
+  if (!response.ok || (await response.json()).events_received !== 1)
+    throw new Error('Unconfirmed Meta event');
 }
 
 app.use((error, _req, res, _next) => {
