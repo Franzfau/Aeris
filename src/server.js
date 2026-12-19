@@ -286,7 +286,10 @@ async function sendMetaEvent(req, { orderId, checkoutId, items, totalMinor, cust
   if (!metaAllowed(req)) return;
   const accessToken = process.env.META_CAPI_ACCESS_TOKEN;
   const pixelId = process.env.META_PIXEL_ID || '921615717643409';
-  if (!accessToken || !pixelId) return;
+  if (!accessToken || !pixelId) {
+    console.warn('Meta CAPI unavailable: configuration missing');
+    return;
+  }
 
   const { firstName, lastName } = getCustomerNameParts(customer);
   const phone = customer?.phone ? String(customer.phone).replace(/\D/g, '') : '';
@@ -337,6 +340,8 @@ async function sendMetaEvent(req, { orderId, checkoutId, items, totalMinor, cust
 
   if (!response.ok || (await response.json()).events_received !== 1)
     throw new Error('Unconfirmed Meta event');
+  // Keep the receipt observable without logging the payload, order ID or identifiers.
+  console.info('Meta CAPI accepted', event.event_name, page.includes('/products/') ? 'product' : page.endsWith('/cart') ? 'cart' : 'website');
 }
 
 app.use((error, _req, res, _next) => {
