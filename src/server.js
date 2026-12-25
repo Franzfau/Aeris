@@ -1,3 +1,4 @@
+import { adminOrders } from './admin-orders.js';
 import crypto from 'node:crypto';
 import cors from 'cors';
 import express from 'express';
@@ -77,6 +78,7 @@ app.use(idempotencyMiddleware(db));
 
 app.get('/', (_, res) => res.json({ ok: true, service: 'Aeris payments backend' }));
 app.get('/health', (_, res) => res.json({ ok: true }));
+app.get('/internal/admin/orders', adminOrders(db));
 app.get('/health/orders', (_, res) => res.json({ revision: RELIABILITY_REVISION }));
 app.get('/health/commerce-events', (_, res) => res.json({ revision: 'cod-events-v1' }));
 app.get('/health/tbc', (_, res) => res.json({ revision: 'tbc-2026-09-09', configured: providerFor('tbc').isConfigured() }));
